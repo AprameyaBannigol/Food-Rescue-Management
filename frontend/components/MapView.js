@@ -84,7 +84,9 @@ export default function MapView({ markers = [], lines = [], onPick, height = 260
         popupAnchor: [0, -30],
       });
       const mk = Lf.marker([m.lat, m.lng], { icon }).addTo(layer.current);
-      if (m.label) mk.bindPopup(m.label);
+      // Leaflet treats a string popup as HTML. Labels hold user text (listing titles, org names),
+      // so pass a text node instead to stop stored XSS (Lab 7 fix).
+      if (m.label) mk.bindPopup(document.createTextNode(String(m.label)));
       if (m.onClick) mk.on('click', m.onClick);
     }
     // Fit once (and again if a pick moves the only marker), so live updates don't keep zooming.
