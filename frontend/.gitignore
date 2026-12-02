@@ -4,3 +4,6 @@ out/
 .env
 .env.local
 *.log
+
+# Redis snapshots (created when redis-server is started from this folder)
+dump.rdb

@@ -104,6 +104,8 @@ const confirmBody = z.object({
 router.post('/:id/confirm', requireRole('ngo'), validate({ params: idParam, body: confirmBody }), async (req, res) => {
   const { delivery, view } = await loadForUser(req.valid.params.id, req.user);
   if (view !== 'ngo') throw forbidden();
+  // Check the state before storing feedback, so a repeated call cannot add extra "food not OK" rows.
+  if (delivery.status !== 'delivered') throw conflict(`Delivery is ${delivery.status}, not delivered`);
   const b = req.valid.body;
   await prisma.feedback.create({
     data: { deliveryId: delivery.id, fromUserId: req.user.id, rating: b.rating, foodOk: b.foodOk, comment: b.comment },
@@ -117,8 +119,12 @@ router.post('/:id/confirm', requireRole('ngo'), validate({ params: idParam, body
 
 // Any party can leave feedback on a finished delivery (for example the donor rating the volunteer).
 router.post('/:id/feedback', validate({ params: idParam, body: confirmBody }), async (req, res) => {
-  const { delivery } = await loadForUser(req.valid.params.id, req.user);
+  const { delivery, view } = await loadForUser(req.valid.params.id, req.user);
+  // Feedback rates the volunteer, so the volunteer cannot rate their own delivery (Lab 7 fix V1(b)).
+  if (view === 'volunteer') throw forbidden('Volunteers cannot rate their own delivery');
   if (!['delivered', 'confirmed'].includes(delivery.status)) throw conflict('Feedback opens after delivery');
+  const already = await prisma.feedback.findFirst({ where: { deliveryId: delivery.id, fromUserId: req.user.id }, select: { id: true } });
+  if (already) throw conflict('You have already left feedback for this delivery');
   const fb = await prisma.feedback.create({ data: { deliveryId: delivery.id, fromUserId: req.user.id, ...req.valid.body } });
   if (delivery.volunteerId) await refreshVolunteerRating(delivery.volunteerId);
   res.status(201).json({ feedback: fb });

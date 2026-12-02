@@ -10,6 +10,7 @@ const { recordStatus } = require('./statusEvents');
 const { notifyUsers } = require('./notify');
 const { emitTo, rooms } = require('../realtime/emitter');
 const { startVolunteerMatching } = require('./deliveryFlow');
+const logger = require('../lib/logger');
 
 const REASON_TEXT = {
   not_open: 'This listing is no longer open',
@@ -23,6 +24,8 @@ const REASON_TEXT = {
 };
 
 async function claimListing(listingId, user, { servings }) {
+  // Checked here too, not only in the route, so other callers cannot reach the DB with bad input.
+  if (!Number.isInteger(servings) || servings < 1) throw badRequest('Servings must be a whole number of at least 1');
   const settings = await getSettings();
   const ngo = await prisma.ngo.findUnique({ where: { userId: user.id } });
   if (!ngo || !ngo.verifiedAt) throw forbidden('NGO profile not verified');
@@ -83,17 +86,22 @@ async function claimListing(listingId, user, { servings }) {
     return { claim, delivery, remaining, status: newStatus };
   });
 
-  emitTo(rooms.listing(listingId), 'listing:status', { listingId, status: result.status, remainingServings: result.remaining });
-  emitTo(rooms.admins, 'listing:status', { listingId, status: result.status, remainingServings: result.remaining });
-  const donor = await prisma.donor.findUnique({ where: { id: listing.donorId } });
-  await notifyUsers([donor.userId], {
-    type: 'claimed',
-    title: 'Your food was claimed',
-    body: `${ngo.orgName} claimed ${servings} servings of "${listing.title}". Finding a volunteer now.`,
-    data: { listingId, deliveryId: result.delivery.id },
-  });
-
-  await startVolunteerMatching(result.delivery.id);
+  // The claim is committed. Side effects must not turn it into an error for the NGO,
+  // or a retry would create a second claim; failures are logged instead.
+  try {
+    emitTo(rooms.listing(listingId), 'listing:status', { listingId, status: result.status, remainingServings: result.remaining });
+    emitTo(rooms.admins, 'listing:status', { listingId, status: result.status, remainingServings: result.remaining });
+    const donor = await prisma.donor.findUnique({ where: { id: listing.donorId } });
+    await notifyUsers([donor.userId], {
+      type: 'claimed',
+      title: 'Your food was claimed',
+      body: `${ngo.orgName} claimed ${servings} servings of "${listing.title}". Finding a volunteer now.`,
+      data: { listingId, deliveryId: result.delivery.id },
+    });
+    await startVolunteerMatching(result.delivery.id);
+  } catch (err) {
+    logger.error({ err, listingId, claimId: result.claim.id }, 'claim saved but a follow-up step failed');
+  }
   return result;
 }
 

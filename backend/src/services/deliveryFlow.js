@@ -2,12 +2,13 @@
 // unassigned -> assigned -> picked_up -> delivered -> confirmed (or failed).
 const prisma = require('../lib/prisma');
 const { addMinutes } = require('../lib/time');
-const { conflict, badRequest, forbidden, notFound } = require('../lib/errors');
+const { AppError, conflict, badRequest, forbidden, notFound } = require('../lib/errors');
+const { redis } = require('../lib/redis');
 const { safeEqual } = require('../lib/codes');
 const { getSettings } = require('./settings');
 const { rankVolunteersForDelivery } = require('./matching');
 const { recordStatus } = require('./statusEvents');
-const { notifyUsers } = require('./notify');
+const { notifyUsers, notifyAdmins } = require('./notify');
 const { escalate } = require('./escalation');
 const { emitTo, rooms } = require('../realtime/emitter');
 const { scheduleVolunteerStage } = require('../jobs/queues');
@@ -196,6 +197,40 @@ async function declineOffer(offerId, user) {
   return { ok: true };
 }
 
+// Handoff codes have only 10,000 values, so wrong guesses are limited (Lab 7 fix V4):
+// after HANDOFF_MAX_FAILS wrong codes the step is locked for HANDOFF_LOCK_S seconds and the
+// admins get a safety issue to follow up. A correct code clears the counter.
+const HANDOFF_MAX_FAILS = 5;
+const HANDOFF_LOCK_S = 15 * 60;
+const failKey = (deliveryId, kind) => `handoff:fails:${deliveryId}:${kind}`;
+
+async function checkHandoffCode(delivery, kind, code, expected, user) {
+  const key = failKey(delivery.id, kind);
+  const fails = Number(await redis.get(key)) || 0;
+  if (fails >= HANDOFF_MAX_FAILS) {
+    throw new AppError(429, 'rate_limited', `Too many wrong ${kind} codes. This step is locked; the admins have been told.`);
+  }
+  if (safeEqual(code, expected)) {
+    if (fails > 0) await redis.del(key);
+    return;
+  }
+  const now = await redis.incr(key);
+  if (now === 1) await redis.expire(key, HANDOFF_LOCK_S);
+  if (now >= HANDOFF_MAX_FAILS) {
+    await redis.expire(key, HANDOFF_LOCK_S);
+    await escalateHandoffLock(delivery, kind, user);
+  }
+  throw badRequest(`Wrong ${kind} code`);
+}
+
+async function escalateHandoffLock(delivery, kind, user) {
+  const description = `${HANDOFF_MAX_FAILS} wrong ${kind} codes were entered for delivery ${delivery.id}. The ${kind} step is locked for ${HANDOFF_LOCK_S / 60} minutes.`;
+  const issue = await prisma.issue.create({
+    data: { type: 'safety', deliveryId: delivery.id, listingId: delivery.claim.listingId, raisedById: user.id, description },
+  });
+  await notifyAdmins({ type: 'handoff_locked', title: 'Handoff code locked', body: description, data: { issueId: issue.id, deliveryId: delivery.id }, urgent: true });
+}
+
 async function assertVolunteerOwns(delivery, user) {
   const volunteer = await prisma.volunteer.findUnique({ where: { userId: user.id } });
   if (!volunteer || delivery.volunteerId !== volunteer.id) throw forbidden('This is not your delivery');
@@ -206,7 +241,7 @@ async function confirmPickup(deliveryId, user, { code, photoUrl, lat, lng }) {
   const delivery = await loadDelivery(prisma, deliveryId);
   await assertVolunteerOwns(delivery, user);
   if (delivery.status !== 'assigned') throw conflict(`Delivery is ${delivery.status}, not assigned`);
-  if (!safeEqual(code, delivery.pickupCode)) throw badRequest('Wrong pickup code');
+  await checkHandoffCode(delivery, 'pickup', code, delivery.pickupCode, user);
 
   const listing = delivery.claim.listing;
   if (listing.status === 'expired' || listing.bestBefore < new Date()) throw conflict('This food is past its safe time');
@@ -232,7 +267,7 @@ async function confirmDrop(deliveryId, user, { code, photoUrl, lat, lng }) {
   const delivery = await loadDelivery(prisma, deliveryId);
   await assertVolunteerOwns(delivery, user);
   if (delivery.status !== 'picked_up') throw conflict(`Delivery is ${delivery.status}, not picked up`);
-  if (!safeEqual(code, delivery.dropCode)) throw badRequest('Wrong drop code');
+  await checkHandoffCode(delivery, 'drop', code, delivery.dropCode, user);
 
   await prisma.$transaction(async (tx) => {
     await tx.delivery.update({

@@ -216,7 +216,11 @@ router.get('/:id', validate({ params: idParam }), async (req, res) => {
     .filter((c) => view !== 'ngo' || c.ngo.userId === u.id)
     .map((c) => ({ ...c, delivery: c.delivery && serializeDelivery(c.delivery, view) }));
 
-  if (view === 'ngo' && claims.length === 0 && !OPEN_LISTING_STATUSES.includes(listing.status)) throw forbidden();
+  // An NGO with no claim on this listing may only see it while it is open, and only once an admin
+  // has verified the account (the feed applies the same rule). Lab 7 fix V1(a).
+  if (view === 'ngo' && claims.length === 0 && (u.status !== 'verified' || !OPEN_LISTING_STATUSES.includes(listing.status))) {
+    throw forbidden();
+  }
   res.json({ listing: { ...listing, claims }, handling: handlingNote(listing.holding) });
 });
 
